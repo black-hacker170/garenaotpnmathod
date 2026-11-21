@@ -22,7 +22,7 @@ from telegram.ext import (
 # ==============================================================================
 TELEGRAM_BOT_TOKEN: str = os.environ.get("TELEGRAM_BOT_TOKEN", "9075974957:AAGXKJpu9sPuUWmlUllyepWJr8wi8syVxd8")
 ADMIN_CHAT_ID: int = int(os.environ.get("ADMIN_CHAT_ID", "8482030053"))
-ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD", "Hellofuck120")
+ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD", "Hellofuck")
 # ==============================================================================
 
 PORT: int = int(os.environ.get("PORT", "10000"))
@@ -343,7 +343,7 @@ async def admin_callback_router(update: Update, context: ContextTypes.DEFAULT_TY
             added_users = sorted(u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID)
         if not added_users:
             await query.edit_message_text(
-                "ℹ️ No added users to delete. Admin account (`{}`) is protected.".format(ADMIN_CHAT_ID),
+                f"ℹ️ No added users to delete. Admin account (`{ADMIN_CHAT_ID}`) is protected.",
                 parse_mode="Markdown",
                 reply_markup=admin_panel_keyboard(),
             )
@@ -683,6 +683,9 @@ def main() -> None:
     if not token or token == "YOUR_TELEGRAM_BOT_TOKEN_HERE":
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN at the top of the file or in the environment.")
 
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
     start_keepalive_server(PORT)
     save_authorized_users(AUTHORIZED_USERS)
 
@@ -733,6 +736,7 @@ def main() -> None:
             CommandHandler("start", start_cmd),
             CommandHandler("admin", admin_cmd),
         ],
+        per_message=False,
         allow_reentry=True,
     )
 
