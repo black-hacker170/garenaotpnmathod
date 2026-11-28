@@ -1,12 +1,24 @@
 import asyncio
+import copy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 import re
+import sqlite3
 from pathlib import Path
 import threading
+
+import httpx
 import requests
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    KeyboardButtonRequestUsers,
+    ReplyKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -20,13 +32,44 @@ from telegram.ext import (
 # ==============================================================================
 # CONFIGURATION (Edit these settings directly or via environment variables)
 # ==============================================================================
-TELEGRAM_BOT_TOKEN: str = os.environ.get("TELEGRAM_BOT_TOKEN", "9075974957:AAGXKJpu9sPuUWmlUllyepWJr8wi8syVxd8")
+TELEGRAM_BOT_TOKEN: str = os.environ.get(
+    "TELEGRAM_BOT_TOKEN",
+    os.environ.get("BOT_TOKEN", "9075974957:AAGXKJpu9sPuUWmlUllyepWJr8wi8syVxd8"),
+).strip()
 ADMIN_CHAT_ID: int = int(os.environ.get("ADMIN_CHAT_ID", "8482030053"))
 ADMIN_PASSWORD: str = os.environ.get("ADMIN_PASSWORD", "Hellofuck")
 # ==============================================================================
 
 PORT: int = int(os.environ.get("PORT", "10000"))
 USERS_FILE = Path("authorized_users.json")
+DB_FILE = "users.db"
+
+API_URL = "https://number-info.mehedisanix.workers.dev/"
+API_OWNER = os.getenv("API_OWNER", "sakib_crm")
+TELEGRAM = os.getenv("TELEGRAM", "sakibcrm")
+DEVELOPER = os.getenv("DEVELOPER", "sakibcrm")
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+# Reply Keyboard Button Labels
+BTN_INGAME_OTP = "🎮 In-Game OTP"
+BTN_UNSUB_OTP = "📩 Single Unsubscribe OTP"
+BTN_LOOKUP = "🔎 Lookup Number"
+BTN_TARGET_LOOKUP = "🎯 Target Lookup"
+BTN_ADMIN_PANEL = "👑 Admin Panel"
+
+BTN_ADD_USER = "➕ Add New User"
+BTN_DEL_ONE = "🗑️ Delete One User"
+BTN_DEL_ALL = "💣 Delete All Users"
+BTN_STATS = "📋 Authorized Count"
+BTN_MAIN_MENU = "🏠 Main Menu"
+BTN_CANCEL = "❌ Cancel"
+
+TARGET_REQUEST_ID = 1001
 
 # Conversation states
 (
@@ -55,8 +98,8 @@ DD_DATA = (
 # In-Game OTP -> /x2m5
 # Single Unsubscribe OTP -> /x2m4
 ENDPOINTS = {
-    "ingame": ("🎮 In-Game OTP", "https://sso.killersharmabot.online/x2m5"),
-    "unsub": ("📩 Single Unsubscribe OTP", "https://sso.killersharmabot.online/x2m4"),
+    "ingame": (BTN_INGAME_OTP, "https://sso.killersharmabot.online/x2m5"),
+    "unsub": (BTN_UNSUB_OTP, "https://sso.killersharmabot.online/x2m4"),
 }
 
 CAPTCHA_EVENTS: dict[int, asyncio.Event] = {}
@@ -87,8 +130,43 @@ def start_keepalive_server(port: int) -> None:
     thread.start()
 
 
+# =====================================
+# SQLITE & JSON USER STORAGE
+# =====================================
+
+def db_execute(sql, params=(), fetch=False):
+    with sqlite3.connect(DB_FILE, timeout=20) as conn:
+        conn.execute("PRAGMA busy_timeout = 20000")
+        cur = conn.cursor()
+        cur.execute(sql, params)
+        if fetch:
+            return cur.fetchall()
+        return cur.rowcount
+
+
+def init_db():
+    db_execute("""
+        CREATE TABLE IF NOT EXISTS allowed_users (
+            chat_id INTEGER PRIMARY KEY,
+            added_by INTEGER,
+            added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    db_execute(
+        """
+        INSERT OR IGNORE INTO allowed_users (chat_id, added_by)
+        VALUES (?, ?)
+        """,
+        (ADMIN_CHAT_ID, ADMIN_CHAT_ID),
+    )
+
+
 def load_authorized_users() -> set[int]:
     users = {ADMIN_CHAT_ID}
+    init_db()
+    for (uid,) in db_execute("SELECT chat_id FROM allowed_users", fetch=True):
+        if isinstance(uid, int) and uid > 0:
+            users.add(uid)
     if USERS_FILE.exists():
         try:
             data = json.loads(USERS_FILE.read_text(encoding="utf-8"))
@@ -96,6 +174,10 @@ def load_authorized_users() -> set[int]:
                 for item in data:
                     if isinstance(item, int) and item > 0:
                         users.add(item)
+                        db_execute(
+                            "INSERT OR IGNORE INTO allowed_users (chat_id, added_by) VALUES (?, ?)",
+                            (item, ADMIN_CHAT_ID),
+                        )
         except Exception:
             pass
     return users
@@ -103,7 +185,19 @@ def load_authorized_users() -> set[int]:
 
 def save_authorized_users(users: set[int]) -> None:
     users.add(ADMIN_CHAT_ID)
+    init_db()
     USERS_FILE.write_text(json.dumps(sorted(users), indent=2), encoding="utf-8")
+    existing_rows = db_execute("SELECT chat_id FROM allowed_users", fetch=True)
+    existing_ids = {row[0] for row in existing_rows}
+    for uid in users:
+        if uid not in existing_ids:
+            db_execute(
+                "INSERT OR IGNORE INTO allowed_users (chat_id, added_by) VALUES (?, ?)",
+                (uid, ADMIN_CHAT_ID),
+            )
+    for uid in existing_ids:
+        if uid != ADMIN_CHAT_ID and uid not in users:
+            db_execute("DELETE FROM allowed_users WHERE chat_id = ?", (uid,))
 
 
 AUTHORIZED_USERS: set[int] = load_authorized_users()
@@ -164,25 +258,143 @@ def send_otp_request(endpoint: str, email: str, dd_cookie: str) -> dict:
     return resp.json()
 
 
-def otp_menu_keyboard(include_admin: bool = False) -> InlineKeyboardMarkup:
+# =====================================
+# REPLY KEYBOARDS
+# =====================================
+
+def otp_menu_keyboard(include_admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton("🎮 In-Game OTP", callback_data="otp:ingame")],
-        [InlineKeyboardButton("📩 Single Unsubscribe OTP", callback_data="otp:unsub")],
+        [KeyboardButton(BTN_INGAME_OTP), KeyboardButton(BTN_UNSUB_OTP)],
+        [
+            KeyboardButton(BTN_LOOKUP),
+            KeyboardButton(
+                text=BTN_TARGET_LOOKUP,
+                request_users=KeyboardButtonRequestUsers(
+                    request_id=TARGET_REQUEST_ID,
+                    user_is_bot=False,
+                    max_quantity=1,
+                    request_name=True,
+                    request_username=True,
+                ),
+            ),
+        ],
     ]
     if include_admin:
-        rows.append([InlineKeyboardButton("👑 Admin Panel", callback_data="admin:auth_prompt")])
-    return InlineKeyboardMarkup(rows)
+        rows.append([KeyboardButton(BTN_ADMIN_PANEL)])
+    rows.append([KeyboardButton(BTN_MAIN_MENU)])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
 
 
-def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("➕ Add New User", callback_data="admin:add_user")],
-        [InlineKeyboardButton("🗑️ Delete One User", callback_data="admin:del_one")],
-        [InlineKeyboardButton("💣 Delete All Users", callback_data="admin:del_all")],
-        [InlineKeyboardButton("📋 Authorized Count", callback_data="admin:stats")],
-        [InlineKeyboardButton("🎮 Main OTP Menu", callback_data="admin:main_menu")],
-    ])
+def admin_panel_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_ADD_USER), KeyboardButton(BTN_DEL_ONE)],
+            [KeyboardButton(BTN_DEL_ALL), KeyboardButton(BTN_STATS)],
+            [KeyboardButton(BTN_MAIN_MENU)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
+
+def cancel_reply_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(BTN_CANCEL), KeyboardButton(BTN_MAIN_MENU)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+# =====================================
+# NUMBER LOOKUP HELPERS
+# =====================================
+
+NAME_KEYS = {
+    "name",
+    "full_name",
+    "fullname",
+    "subscriber_name",
+    "subscribername",
+    "customer_name",
+    "ownername",
+    "user_name",
+}
+
+HIDDEN_JSON_KEYS = {
+    "apiowner",
+    "telegram",
+    "developer",
+}
+
+
+def _normalize_key(key):
+    return str(key).strip().lower().replace(" ", "").replace("_", "")
+
+
+def _iter_names(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if _normalize_key(key) in NAME_KEYS and isinstance(value, str):
+                if value.strip():
+                    yield value.strip()
+            yield from _iter_names(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_names(item)
+
+
+def extract_name(data):
+    if not isinstance(data, dict):
+        return None
+    for value in _iter_names(data):
+        return value
+    return None
+
+
+def _strip_hidden_keys(node):
+    if isinstance(node, dict):
+        return {
+            key: _strip_hidden_keys(value)
+            for key, value in node.items()
+            if _normalize_key(key) not in HIDDEN_JSON_KEYS
+        }
+    if isinstance(node, list):
+        return [_strip_hidden_keys(item) for item in node]
+    return node
+
+
+def safe_api_result(data):
+    if not isinstance(data, dict):
+        return {"error": "The API returned an invalid JSON response."}
+    return _strip_hidden_keys(copy.deepcopy(data))
+
+
+async def lookup_number(number):
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            API_URL,
+            params={"numb": number},
+        )
+        response.raise_for_status()
+        return response.json()
+
+
+async def send_long_output(message, text, reply_markup=None):
+    limit = 3800
+    chunks = [text[index:index + limit] for index in range(0, len(text), limit)]
+    for index, chunk in enumerate(chunks, start=1):
+        if len(chunks) > 1:
+            chunk = f"📄 PART {index}/{len(chunks)}\n" + chunk
+        await message.reply_text(
+            chunk,
+            disable_web_page_preview=True,
+            reply_markup=reply_markup if index == len(chunks) else None,
+        )
+
+
+# =====================================
+# ACCESS & COMMAND HANDLERS
+# =====================================
 
 async def deny_access(update: Update) -> None:
     msg = "🚫 Access Denied. You are not authorized to use this bot."
@@ -212,7 +424,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
 
     context.user_data.clear()
     await update.message.reply_text(
-        "🤖 *OTP Dispatch Console*\nSelect an OTP option below:",
+        "🤖 *OTP & Lookup Console*\nSelect an option from the keyboard below:",
         parse_mode="Markdown",
         reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
     )
@@ -230,23 +442,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     await update.message.reply_text(
         "🔐 *Admin Authentication Required*\nEnter the admin password to unlock the Admin Panel:",
         parse_mode="Markdown",
-    )
-    return ADMIN_PANEL_PASS_STATE
-
-
-async def admin_auth_prompt_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    if not is_admin(chat_id):
-        await deny_admin(update)
-        return ConversationHandler.END
-
-    await query.answer()
-    context.user_data.clear()
-    context.user_data["admin_authenticated"] = False
-    await query.edit_message_text(
-        "🔐 *Admin Authentication Required*\nEnter the admin password to access Admin Panel controls:",
-        parse_mode="Markdown",
+        reply_markup=cancel_reply_keyboard(),
     )
     return ADMIN_PANEL_PASS_STATE
 
@@ -258,10 +454,19 @@ async def admin_verify_panel_password(update: Update, context: ContextTypes.DEFA
         return ConversationHandler.END
 
     entered = (update.message.text or "").strip()
+    if entered in (BTN_CANCEL, BTN_MAIN_MENU):
+        context.user_data.clear()
+        await update.message.reply_text(
+            "🤖 *OTP & Lookup Console*\nSelect an option below:",
+            parse_mode="Markdown",
+            reply_markup=otp_menu_keyboard(include_admin=True),
+        )
+        return OTP_MODE_STATE
+
     if entered != ADMIN_PASSWORD:
         context.user_data.clear()
         await update.message.reply_text(
-            "❌ Wrong admin password. Returning to OTP menu.",
+            "❌ Wrong admin password. Returning to main menu.",
             reply_markup=otp_menu_keyboard(include_admin=True),
         )
         return OTP_MODE_STATE
@@ -279,107 +484,21 @@ def ensure_panel_unlocked(context: ContextTypes.DEFAULT_TYPE) -> bool:
     return bool(context.user_data.get("admin_authenticated"))
 
 
-async def admin_callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    if not is_admin(chat_id):
-        await deny_admin(update)
-        return ConversationHandler.END
-
-    if not ensure_panel_unlocked(context):
-        await query.answer("Password required", show_alert=True)
-        await query.message.reply_text(
-            "🔐 Session locked. Enter the admin password to open Admin Panel:",
-            parse_mode="Markdown",
-        )
-        return ADMIN_PANEL_PASS_STATE
-
-    await query.answer()
-    action = query.data
-
-    if action == "admin:open":
-        await query.edit_message_text(
-            "👑 *Admin Panel*\nSelect an operation:",
-            parse_mode="Markdown",
-            reply_markup=admin_panel_keyboard(),
-        )
-        return ConversationHandler.END
-
-    if action == "admin:stats":
-        async with STATE_LOCK:
-            total_all = len(AUTHORIZED_USERS)
-            added_users = sorted(u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID)
-        preview = ", ".join(f"`{u}`" for u in added_users[:15]) if added_users else "_None_"
-        if len(added_users) > 15:
-            preview += f" (+{len(added_users) - 15} more)"
-        await query.edit_message_text(
-            f"📊 *Authorized Summary*\n"
-            f"• Total Authorized (incl. Admin): `{total_all}`\n"
-            f"• Added Users (`{len(added_users)}`): {preview}\n"
-            f"• Admin ID: `{ADMIN_CHAT_ID}`",
-            parse_mode="Markdown",
-            reply_markup=admin_panel_keyboard(),
-        )
-        return ConversationHandler.END
-
-    if action == "admin:main_menu":
-        context.user_data["admin_authenticated"] = False
-        await query.edit_message_text(
-            "🤖 *OTP Dispatch Console*\nSelect an OTP option below:",
-            parse_mode="Markdown",
-            reply_markup=otp_menu_keyboard(include_admin=True),
-        )
-        return OTP_MODE_STATE
-
-    if action == "admin:add_user":
-        await query.edit_message_text(
-            "➕ *Add New User — Step 1/4*\nEnter the target user's numeric *Telegram ID*:",
-            parse_mode="Markdown",
-        )
-        return ADMIN_USER_ID_STATE
-
-    if action == "admin:del_one":
-        async with STATE_LOCK:
-            added_users = sorted(u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID)
-        if not added_users:
-            await query.edit_message_text(
-                f"ℹ️ No added users to delete. Admin account (`{ADMIN_CHAT_ID}`) is protected.",
-                parse_mode="Markdown",
-                reply_markup=admin_panel_keyboard(),
-            )
-            return ConversationHandler.END
-
-        user_list_str = "\n".join(f"• `{u}`" for u in added_users)
-        await query.edit_message_text(
-            f"🗑️ *Delete One User*\nCurrent added users:\n{user_list_str}\n\n"
-            f"Send the numeric *Chat ID / Telegram ID* to remove:",
-            parse_mode="Markdown",
-        )
-        return ADMIN_DELETE_ONE_STATE
-
-    if action == "admin:del_all":
-        async with STATE_LOCK:
-            count_added = len([u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID])
-        if count_added == 0:
-            await query.edit_message_text(
-                "ℹ️ There are currently `0` added users to delete.",
-                parse_mode="Markdown",
-                reply_markup=admin_panel_keyboard(),
-            )
-            return ConversationHandler.END
-
-        confirm_kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"💣 Confirm Delete All ({count_added})", callback_data="admin:del_all_yes")],
-            [InlineKeyboardButton("↩️ Cancel", callback_data="admin:open")],
-        ])
-        await query.edit_message_text(
-            f"⚠️ *Delete All Added Users?*\n"
-            f"This will revoke access for `{count_added}` added user(s) while keeping Admin `{ADMIN_CHAT_ID}`.",
-            parse_mode="Markdown",
-            reply_markup=confirm_kb,
-        )
-        return ADMIN_DELETE_ALL_CONFIRM_STATE
-
+async def handle_admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    async with STATE_LOCK:
+        total_all = len(AUTHORIZED_USERS)
+        added_users = sorted(u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID)
+    preview = ", ".join(f"`{u}`" for u in added_users[:15]) if added_users else "_None_"
+    if len(added_users) > 15:
+        preview += f" (+{len(added_users) - 15} more)"
+    await update.message.reply_text(
+        f"📊 *Authorized Summary*\n"
+        f"• Total Authorized (incl. Admin): `{total_all}`\n"
+        f"• Added Users (`{len(added_users)}`): {preview}\n"
+        f"• Admin ID: `{ADMIN_CHAT_ID}`",
+        parse_mode="Markdown",
+        reply_markup=admin_panel_keyboard(),
+    )
     return ConversationHandler.END
 
 
@@ -389,13 +508,19 @@ async def admin_receive_user_id(update: Update, context: ContextTypes.DEFAULT_TY
         await deny_admin(update)
         return ConversationHandler.END
     if not ensure_panel_unlocked(context):
-        await update.message.reply_text("🔐 Enter admin password first:")
+        await update.message.reply_text("🔐 Enter admin password first:", reply_markup=cancel_reply_keyboard())
         return ADMIN_PANEL_PASS_STATE
 
-    target_user_id = parse_positive_int(update.message.text or "")
+    raw_text = (update.message.text or "").strip()
+    if raw_text in (BTN_CANCEL, BTN_MAIN_MENU):
+        await update.message.reply_text("👑 *Admin Panel*", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+        return ConversationHandler.END
+
+    target_user_id = parse_positive_int(raw_text)
     if target_user_id is None:
         await update.message.reply_text(
-            "⚠️ Invalid Telegram ID. Send a valid positive numeric Telegram ID:"
+            "⚠️ Invalid Telegram ID. Send a valid positive numeric Telegram ID:",
+            reply_markup=cancel_reply_keyboard(),
         )
         return ADMIN_USER_ID_STATE
 
@@ -403,6 +528,7 @@ async def admin_receive_user_id(update: Update, context: ContextTypes.DEFAULT_TY
     await update.message.reply_text(
         f"✅ Telegram ID `{target_user_id}` verified.\n🔐 *Step 2/4:* Enter the authorization password:",
         parse_mode="Markdown",
+        reply_markup=cancel_reply_keyboard(),
     )
     return ADMIN_ADD_PASS_STATE
 
@@ -413,10 +539,15 @@ async def admin_receive_add_password(update: Update, context: ContextTypes.DEFAU
         await deny_admin(update)
         return ConversationHandler.END
     if not ensure_panel_unlocked(context):
-        await update.message.reply_text("🔐 Enter admin password first:")
+        await update.message.reply_text("🔐 Enter admin password first:", reply_markup=cancel_reply_keyboard())
         return ADMIN_PANEL_PASS_STATE
 
     entered_password = (update.message.text or "").strip()
+    if entered_password in (BTN_CANCEL, BTN_MAIN_MENU):
+        context.user_data.pop("pending_tg_user_id", None)
+        await update.message.reply_text("👑 *Admin Panel*", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+        return ConversationHandler.END
+
     if entered_password != ADMIN_PASSWORD:
         context.user_data.pop("pending_tg_user_id", None)
         await update.message.reply_text(
@@ -451,11 +582,8 @@ async def admin_confirm_new(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await query.answer()
     if query.data == "admin:open":
         context.user_data.pop("pending_tg_user_id", None)
-        await query.edit_message_text(
-            "👑 *Admin Panel*",
-            parse_mode="Markdown",
-            reply_markup=admin_panel_keyboard(),
-        )
+        await query.edit_message_text("👑 *Admin Panel*", parse_mode="Markdown")
+        await query.message.reply_text("Select an operation:", reply_markup=admin_panel_keyboard())
         return ConversationHandler.END
 
     await query.edit_message_text(
@@ -471,13 +599,20 @@ async def admin_receive_chat_id(update: Update, context: ContextTypes.DEFAULT_TY
         await deny_admin(update)
         return ConversationHandler.END
     if not ensure_panel_unlocked(context):
-        await update.message.reply_text("🔐 Enter admin password first:")
+        await update.message.reply_text("🔐 Enter admin password first:", reply_markup=cancel_reply_keyboard())
         return ADMIN_PANEL_PASS_STATE
 
-    new_chat_id = parse_positive_int(update.message.text or "")
+    raw_text = (update.message.text or "").strip()
+    if raw_text in (BTN_CANCEL, BTN_MAIN_MENU):
+        context.user_data.pop("pending_tg_user_id", None)
+        await update.message.reply_text("👑 *Admin Panel*", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+        return ConversationHandler.END
+
+    new_chat_id = parse_positive_int(raw_text)
     if new_chat_id is None:
         await update.message.reply_text(
-            "⚠️ Invalid Telegram Chat ID. Send a valid positive numeric Chat ID:"
+            "⚠️ Invalid Telegram Chat ID. Send a valid positive numeric Chat ID:",
+            reply_markup=cancel_reply_keyboard(),
         )
         return ADMIN_CHAT_ID_STATE
 
@@ -500,13 +635,19 @@ async def admin_delete_one_user(update: Update, context: ContextTypes.DEFAULT_TY
         await deny_admin(update)
         return ConversationHandler.END
     if not ensure_panel_unlocked(context):
-        await update.message.reply_text("🔐 Enter admin password first:")
+        await update.message.reply_text("🔐 Enter admin password first:", reply_markup=cancel_reply_keyboard())
         return ADMIN_PANEL_PASS_STATE
 
-    target_id = parse_positive_int(update.message.text or "")
+    raw_text = (update.message.text or "").strip()
+    if raw_text in (BTN_CANCEL, BTN_MAIN_MENU):
+        await update.message.reply_text("👑 *Admin Panel*", parse_mode="Markdown", reply_markup=admin_panel_keyboard())
+        return ConversationHandler.END
+
+    target_id = parse_positive_int(raw_text)
     if target_id is None:
         await update.message.reply_text(
-            "⚠️ Invalid ID format. Send a valid positive numeric ID to delete:"
+            "⚠️ Invalid ID format. Send a valid positive numeric ID to delete:",
+            reply_markup=cancel_reply_keyboard(),
         )
         return ADMIN_DELETE_ONE_STATE
 
@@ -523,11 +664,11 @@ async def admin_delete_one_user(update: Update, context: ContextTypes.DEFAULT_TY
             AUTHORIZED_USERS.discard(target_id)
             save_authorized_users(AUTHORIZED_USERS)
 
-    if existed:
-        msg = f"🗑️ Removed user `{target_id}` from authorized list."
-    else:
-        msg = f"ℹ️ ID `{target_id}` was not in the authorized user list."
-
+    msg = (
+        f"🗑️ Removed user `{target_id}` from authorized list."
+        if existed
+        else f"ℹ️ ID `{target_id}` was not in the authorized user list."
+    )
     await update.message.reply_text(
         msg,
         parse_mode="Markdown",
@@ -548,11 +689,8 @@ async def admin_delete_all_confirm(update: Update, context: ContextTypes.DEFAULT
 
     await query.answer()
     if query.data == "admin:open":
-        await query.edit_message_text(
-            "👑 *Admin Panel*\nDelete-all cancelled.",
-            parse_mode="Markdown",
-            reply_markup=admin_panel_keyboard(),
-        )
+        await query.edit_message_text("👑 *Admin Panel*\nDelete-all cancelled.", parse_mode="Markdown")
+        await query.message.reply_text("Select an operation:", reply_markup=admin_panel_keyboard())
         return ConversationHandler.END
 
     async with STATE_LOCK:
@@ -564,28 +702,24 @@ async def admin_delete_all_confirm(update: Update, context: ContextTypes.DEFAULT
     await query.edit_message_text(
         f"💣 *All Added Users Deleted*\nRemoved `{removed_count}` user(s). Admin `{ADMIN_CHAT_ID}` retained.",
         parse_mode="Markdown",
-        reply_markup=admin_panel_keyboard(),
     )
+    await query.message.reply_text("Select an operation:", reply_markup=admin_panel_keyboard())
     return ConversationHandler.END
 
 
-async def otp_select_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    query = update.callback_query
-    chat_id = update.effective_chat.id if update.effective_chat else None
-    if not is_authorized(chat_id):
-        await deny_access(update)
-        return ConversationHandler.END
+# =====================================
+# OTP & NUMBER LOOKUP EXECUTION
+# =====================================
 
-    await query.answer()
-    _, mode_key = query.data.split(":", 1)
+async def start_otp_flow(update: Update, context: ContextTypes.DEFAULT_TYPE, mode_key: str) -> int:
     label, endpoint = ENDPOINTS[mode_key]
-
     context.user_data["otp_mode"] = mode_key
     context.user_data["otp_label"] = label
     context.user_data["otp_endpoint"] = endpoint
-
-    await query.edit_message_text(f"{label} selected.")
-    await query.message.reply_text("✉️ Enter target Gmail address (e.g., example@gmail.com):")
+    await update.message.reply_text(
+        f"{label} selected.\n✉️ Enter target Gmail address (e.g., example@gmail.com):",
+        reply_markup=cancel_reply_keyboard(),
+    )
     return OTP_EMAIL_STATE
 
 
@@ -595,10 +729,23 @@ async def otp_receive_email_and_run(update: Update, context: ContextTypes.DEFAUL
         await deny_access(update)
         return ConversationHandler.END
 
-    email = (update.message.text or "").strip().lower()
+    raw_text = (update.message.text or "").strip()
+    if raw_text in (BTN_CANCEL, BTN_MAIN_MENU):
+        context.user_data.pop("otp_mode", None)
+        context.user_data.pop("otp_label", None)
+        context.user_data.pop("otp_endpoint", None)
+        await update.message.reply_text(
+            "🤖 *OTP & Lookup Console*\nSelect an option below:",
+            parse_mode="Markdown",
+            reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
+        )
+        return OTP_MODE_STATE
+
+    email = raw_text.lower()
     if not is_valid_email(email):
         await update.message.reply_text(
-            "⚠️ Invalid email address. Enter a valid Gmail address (e.g., example@gmail.com):"
+            "⚠️ Invalid email address. Enter a valid Gmail address (e.g., example@gmail.com):",
+            reply_markup=cancel_reply_keyboard(),
         )
         return OTP_EMAIL_STATE
 
@@ -606,7 +753,7 @@ async def otp_receive_email_and_run(update: Update, context: ContextTypes.DEFAUL
     label = context.user_data.get("otp_label")
     if not endpoint or not label:
         await update.message.reply_text(
-            "⚠️ Session expired. Use /start to pick an OTP option.",
+            "⚠️ Session expired. Pick an OTP option from the keyboard:",
             reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
         )
         return OTP_MODE_STATE
@@ -619,7 +766,10 @@ async def otp_receive_email_and_run(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text(f"🍪 Cookie: `{dd_cookie[:25]}...`", parse_mode="Markdown")
         result = await asyncio.to_thread(send_otp_request, endpoint, email, dd_cookie)
     except Exception as exc:
-        await update.message.reply_text(f"❌ Request failed: {exc}")
+        await update.message.reply_text(
+            f"❌ Request failed: {exc}",
+            reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
+        )
         return ConversationHandler.END
 
     if result.get("clear_datadome") is True and result.get("url"):
@@ -646,7 +796,10 @@ async def otp_receive_email_and_run(update: Update, context: ContextTypes.DEFAUL
             await update.message.reply_text(f"🍪 New Cookie: `{dd_cookie[:25]}...`", parse_mode="Markdown")
             result = await asyncio.to_thread(send_otp_request, endpoint, email, dd_cookie)
         except Exception as exc:
-            await update.message.reply_text(f"❌ Retry failed: {exc}")
+            await update.message.reply_text(
+                f"❌ Retry failed: {exc}",
+                reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
+            )
             return ConversationHandler.END
 
     await update.message.reply_text(
@@ -655,6 +808,214 @@ async def otp_receive_email_and_run(update: Update, context: ContextTypes.DEFAUL
         reply_markup=otp_menu_keyboard(include_admin=is_admin(chat_id)),
     )
     return ConversationHandler.END
+
+
+async def run_number_lookup(update: Update, context: ContextTypes.DEFAULT_TYPE, raw_number: str) -> None:
+    chat_id = update.effective_chat.id
+    admin_flag = is_admin(chat_id)
+    number = re.sub(r"[\s-]", "", raw_number)
+
+    if not re.fullmatch(r"01[3-9]\d{8}", number):
+        await update.message.reply_text(
+            "❌ Invalid Number!\nSend a valid 11-digit BD mobile number.",
+            reply_markup=cancel_reply_keyboard(),
+        )
+        return
+
+    processing_message = await update.message.reply_text(
+        "🔎 API Request Processing...\n⏳ Please wait..."
+    )
+
+    try:
+        api_data = await lookup_number(number)
+        safe_data = safe_api_result(api_data)
+        name = extract_name(safe_data)
+
+        output = (
+            "🇧🇩 BD NUMBER LOOKUP BOT\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"👤 Name: {name or 'N/A'}\n"
+            f"📞 Number: {number}\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            + json.dumps(safe_data, ensure_ascii=False, indent=2)
+            + "\n\n━━━━━━━━━━━━━━━━━━\n"
+            + f"👑 API Owner: {API_OWNER}\n"
+            + f"✈️ Telegram: {TELEGRAM}\n"
+            + f"💻 Developer: {DEVELOPER}\n"
+            + "━━━━━━━━━━━━━━━━━━"
+        )
+
+        await processing_message.delete()
+        await send_long_output(
+            update.message,
+            output,
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+    except httpx.TimeoutException:
+        await processing_message.edit_text("⏳ API Timeout!\nTry again later.")
+        await update.message.reply_text(
+            "Select an option:",
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+    except httpx.HTTPStatusError as error:
+        logger.warning("API HTTP error: %s", error)
+        await processing_message.edit_text("❌ API Error!\nTry again later.")
+        await update.message.reply_text(
+            "Select an option:",
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+    except Exception:
+        logger.exception("Lookup failed")
+        await processing_message.edit_text("❌ API Error!\nTry again later.")
+        await update.message.reply_text(
+            "Select an option:",
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+
+
+async def users_shared(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if not is_authorized(chat_id):
+        await deny_access(update)
+        return
+
+    admin_flag = is_admin(chat_id)
+    shared = update.effective_message.users_shared
+
+    if not shared or not shared.users:
+        await update.effective_message.reply_text(
+            "❌ No user selected.",
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+        return
+
+    for user in shared.users:
+        user_id = user.user_id
+        first_name = user.first_name or "Unknown"
+        last_name = f" {user.last_name}" if user.last_name else ""
+        full_name = f"{first_name}{last_name}".strip()
+        username_line = (
+            f"🔗 Username: @{user.username}"
+            if user.username
+            else "🔗 Username: Not Available"
+        )
+
+        await update.effective_message.reply_text(
+            "✅ LOOKUP SUCCESS\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"🆔 User ID: {user_id}\n"
+            f"👤 Name: {full_name}\n"
+            f"{username_line}"
+        )
+
+    await update.effective_message.reply_text(
+        "🔎 Select another option:",
+        reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+    )
+
+
+async def reply_keyboard_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    chat_id = update.effective_chat.id if update.effective_chat else None
+    if not is_authorized(chat_id):
+        await deny_access(update)
+        return ConversationHandler.END
+
+    admin_flag = is_admin(chat_id)
+    text = (update.message.text or "").strip()
+
+    if text in (BTN_MAIN_MENU, BTN_CANCEL):
+        context.user_data.clear()
+        await update.message.reply_text(
+            "🤖 *OTP & Lookup Console*\nSelect an option from the keyboard below:",
+            parse_mode="Markdown",
+            reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+        )
+        return OTP_MODE_STATE
+
+    if text == BTN_INGAME_OTP:
+        return await start_otp_flow(update, context, "ingame")
+
+    if text == BTN_UNSUB_OTP:
+        return await start_otp_flow(update, context, "unsub")
+
+    if text == BTN_LOOKUP:
+        context.user_data["mode"] = "lookup"
+        await update.message.reply_text(
+            "🔎 Send the phone number you want to look up.\n\nExample: 017XXXXXXXX",
+            reply_markup=cancel_reply_keyboard(),
+        )
+        return OTP_MODE_STATE
+
+    if text == BTN_ADMIN_PANEL:
+        if not admin_flag:
+            await deny_admin(update)
+            return ConversationHandler.END
+        return await admin_cmd(update, context)
+
+    if ensure_panel_unlocked(context) and admin_flag:
+        if text == BTN_ADD_USER:
+            await update.message.reply_text(
+                "➕ *Add New User — Step 1/4*\nEnter the target user's numeric *Telegram ID*:",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return ADMIN_USER_ID_STATE
+
+        if text == BTN_DEL_ONE:
+            async with STATE_LOCK:
+                added_users = sorted(u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID)
+            if not added_users:
+                await update.message.reply_text(
+                    f"ℹ️ No added users to delete. Admin account (`{ADMIN_CHAT_ID}`) is protected.",
+                    parse_mode="Markdown",
+                    reply_markup=admin_panel_keyboard(),
+                )
+                return ConversationHandler.END
+
+            user_list_str = "\n".join(f"• `{u}`" for u in added_users)
+            await update.message.reply_text(
+                f"🗑️ *Delete One User*\nCurrent added users:\n{user_list_str}\n\n"
+                f"Send the numeric *Chat ID / Telegram ID* to remove:",
+                parse_mode="Markdown",
+                reply_markup=cancel_reply_keyboard(),
+            )
+            return ADMIN_DELETE_ONE_STATE
+
+        if text == BTN_DEL_ALL:
+            async with STATE_LOCK:
+                count_added = len([u for u in AUTHORIZED_USERS if u != ADMIN_CHAT_ID])
+            if count_added == 0:
+                await update.message.reply_text(
+                    "ℹ️ There are currently `0` added users to delete.",
+                    parse_mode="Markdown",
+                    reply_markup=admin_panel_keyboard(),
+                )
+                return ConversationHandler.END
+
+            confirm_kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton(f"💣 Confirm Delete All ({count_added})", callback_data="admin:del_all_yes")],
+                [InlineKeyboardButton("↩️ Cancel", callback_data="admin:open")],
+            ])
+            await update.message.reply_text(
+                f"⚠️ *Delete All Added Users?*\n"
+                f"This will revoke access for `{count_added}` added user(s) while keeping Admin `{ADMIN_CHAT_ID}`.",
+                parse_mode="Markdown",
+                reply_markup=confirm_kb,
+            )
+            return ADMIN_DELETE_ALL_CONFIRM_STATE
+
+        if text == BTN_STATS:
+            return await handle_admin_stats(update, context)
+
+    if context.user_data.get("mode") == "lookup":
+        await run_number_lookup(update, context, text)
+        return OTP_MODE_STATE
+
+    await update.message.reply_text(
+        "Please select an option from the keyboard below:",
+        reply_markup=otp_menu_keyboard(include_admin=admin_flag),
+    )
+    return OTP_MODE_STATE
 
 
 async def captcha_solved_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -691,42 +1052,38 @@ def main() -> None:
 
     app = Application.builder().token(token).build()
 
+    menu_filter = filters.TEXT & ~filters.COMMAND
+
     conv = ConversationHandler(
         entry_points=[
             CommandHandler("start", start_cmd),
             CommandHandler("admin", admin_cmd),
-            CallbackQueryHandler(otp_select_mode, pattern=r"^otp:(ingame|unsub)$"),
-            CallbackQueryHandler(admin_auth_prompt_callback, pattern=r"^admin:auth_prompt$"),
-            CallbackQueryHandler(
-                admin_callback_router,
-                pattern=r"^admin:(open|stats|main_menu|add_user|del_one|del_all)$",
-            ),
+            MessageHandler(menu_filter, reply_keyboard_router),
         ],
         states={
             OTP_MODE_STATE: [
-                CallbackQueryHandler(otp_select_mode, pattern=r"^otp:(ingame|unsub)$"),
-                CallbackQueryHandler(admin_auth_prompt_callback, pattern=r"^admin:auth_prompt$"),
+                MessageHandler(menu_filter, reply_keyboard_router),
             ],
             OTP_EMAIL_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, otp_receive_email_and_run),
+                MessageHandler(menu_filter, otp_receive_email_and_run),
             ],
             ADMIN_PANEL_PASS_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_verify_panel_password),
+                MessageHandler(menu_filter, admin_verify_panel_password),
             ],
             ADMIN_USER_ID_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_receive_user_id),
+                MessageHandler(menu_filter, admin_receive_user_id),
             ],
             ADMIN_ADD_PASS_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_receive_add_password),
+                MessageHandler(menu_filter, admin_receive_add_password),
             ],
             ADMIN_CONFIRM_NEW_STATE: [
                 CallbackQueryHandler(admin_confirm_new, pattern=r"^admin:(confirm_new|open)$"),
             ],
             ADMIN_CHAT_ID_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_receive_chat_id),
+                MessageHandler(menu_filter, admin_receive_chat_id),
             ],
             ADMIN_DELETE_ONE_STATE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, admin_delete_one_user),
+                MessageHandler(menu_filter, admin_delete_one_user),
             ],
             ADMIN_DELETE_ALL_CONFIRM_STATE: [
                 CallbackQueryHandler(admin_delete_all_confirm, pattern=r"^admin:(del_all_yes|open)$"),
@@ -741,6 +1098,12 @@ def main() -> None:
     )
 
     app.add_handler(conv)
+    app.add_handler(
+        MessageHandler(
+            filters.StatusUpdate.USERS_SHARED,
+            users_shared,
+        )
+    )
     app.add_handler(CallbackQueryHandler(captcha_solved_callback, pattern=r"^captcha:solved$"))
     app.add_handler(MessageHandler(filters.ALL, unauthorized_message_guard))
 
